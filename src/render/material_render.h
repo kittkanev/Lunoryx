@@ -81,13 +81,29 @@ static GLuint StudioTexture(const StudioMaterial &material) {
     // allocation. Swapping and shrinking them never allocates during upload.
     next.reserve(size_t(std::max(1,image.width/2))*std::max(1,image.height/2)*4);
     while(!g_TextureCache.empty()&&(g_TextureCacheBytes+value.Bytes>kTextureBudget||g_TextureCache.size()>=256))EvictOldestStudioTexture();
+    // Upload tightly packed RGBA regardless of state left by another pass.
+    // Save after eviction so a deleted texture is never rebound on exit.
+    struct TextureUploadState {
+      GLint Binding = 0;
+      TextureUploadState() {
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &Binding);
+        glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+      }
+      ~TextureUploadState() {
+        glPopClientAttrib();
+        glBindTexture(GL_TEXTURE_2D, GLuint(Binding));
+      }
+    } uploadState;
     glGenTextures(1, &value.Id);
     glBindTexture(GL_TEXTURE_2D, value.Id);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, image.width, image.height, 0,
                  GL_RGBA, GL_UNSIGNED_BYTE, previous.data());
     // Build every mip level, including NPOT images, on OpenGL 2.1 drivers.
@@ -102,7 +118,6 @@ static GLuint StudioTexture(const StudioMaterial &material) {
       }
       glTexImage2D(GL_TEXTURE_2D,++level,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,next.data());previous.swap(next);width=w;height=h;
     }
-    glBindTexture(GL_TEXTURE_2D, 0);
   } catch (const std::exception &e) {
     if(value.Id)glDeleteTextures(1,&value.Id);
     value.Id=0;value.Bytes=0;
@@ -128,7 +143,7 @@ static void ClearStudioTextures() {
   g_TextureCache.clear();g_TextureCacheBytes=0;
   ++g_TextureGeneration;
 }
-static void RenderLitMeshLegacy(const GameObject &object) {
+static void RenderLitMeshLegacy(const GameObject &object, bool depthOnly = false) {
   static StudioMesh primitives[5];
   const StudioMesh *primitive = nullptr;
   if (object.Vertices.empty()) {
@@ -149,6 +164,16 @@ static void RenderLitMeshLegacy(const GameObject &object) {
   const auto &faces = primitive ? primitive->Faces : object.Faces;
   const auto &materials =
       primitive ? primitive->FaceMaterials : object.FaceMaterials;
+  if (depthOnly) {
+    if (indices.empty()) return;
+    glBegin(GL_TRIANGLES);
+    for (uint32_t index : indices)
+      glVertex3fv(positions.data() + size_t(index) * 3);
+    glEnd();
+    ++g_StudioRenderStats.DrawCalls;
+    g_StudioRenderStats.Triangles += indices.size() / 3;
+    return;
+  }
   glEnable(GL_LIGHTING);
   glEnable(GL_LIGHT0);
   glEnable(GL_NORMALIZE);
@@ -210,7 +235,11 @@ static void RenderLitMeshLegacy(const GameObject &object) {
           glNormal3fv(normals.data() + v * 3);
         else
           glNormal3f(normal.x, normal.y, normal.z);
-        if (!uv.empty())
+        // A mesh without UVs must not inherit the previous mesh's last
+        // immediate-mode texture coordinate. Match the cached path.
+        if (uv.empty())
+          glTexCoord2f(0, 0);
+        else
           glTexCoord2f(uv[v * 2], uv[v * 2 + 1]);
         glVertex3fv(positions.data() + v * 3);
       }
@@ -226,9 +255,9 @@ static void RenderLitMeshLegacy(const GameObject &object) {
 }
 
 #include "src/render/render_geometry.h"
-static void RenderLitMesh(const GameObject &object) {
+static void RenderLitMesh(const GameObject &object, bool depthOnly = false) {
   if (!g_StudioMeshCaching) {
-    RenderLitMeshLegacy(object);
+    RenderLitMeshLegacy(object, depthOnly);
     return;
   }
   static StudioMesh primitives[5];
@@ -261,26 +290,14 @@ static void RenderLitMesh(const GameObject &object) {
     AppendConsole(std::string("Mesh cache: ") + error.what() + "\n");
   }
   if (!entry) {
-    RenderLitMeshLegacy(object);
+    RenderLitMeshLegacy(object, depthOnly);
     return;
   }
   if (!StudioGeometry::Visible(*entry, object)) {
     ++g_StudioRenderStats.CulledObjects;
     return;
   }
-  glEnable(GL_LIGHTING);
-  glEnable(GL_LIGHT0);
-  glEnable(GL_NORMALIZE);
-  glEnable(GL_COLOR_MATERIAL);
-  glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
-  GLfloat light[] = {-.4f, .8f, 1, 0}, ambient[] = {.25f, .25f, .3f, 1},
-          diffuse[] = {.85f, .85f, .85f, 1};
-  glLightfv(GL_LIGHT0, GL_POSITION, light);
-  glLightfv(GL_LIGHT0, GL_AMBIENT, ambient);
-  glLightfv(GL_LIGHT0, GL_DIFFUSE, diffuse);
   auto &functions = StudioGeometry::g_Functions;
-  if (functions.ClientTexture)
-    functions.ClientTexture(GL_TEXTURE0);
   const bool vbo = entry->VertexBuffer != 0;
   if (functions.Bind) {
     functions.Bind(GL_ARRAY_BUFFER, vbo ? entry->VertexBuffer : 0);
@@ -292,6 +309,40 @@ static void RenderLitMesh(const GameObject &object) {
   const auto offset = [&](size_t bytes) -> const void * {
     return vbo ? reinterpret_cast<const void *>(bytes) : pointer + bytes;
   };
+  if (depthOnly) {
+    // All material batches are contiguous in the index buffer. Opaque depth
+    // needs positions only; touching textures here caused unnecessary work.
+    if (!entry->Batches.empty()) {
+      const auto &last = entry->Batches.back();
+      const size_t count = last.Offset + last.Count;
+      glEnableClientState(GL_VERTEX_ARRAY);
+      glVertexPointer(3, GL_FLOAT, sizeof(StudioGeometry::Vertex),
+                      offset(offsetof(StudioGeometry::Vertex, Position)));
+      glDrawElements(GL_TRIANGLES, GLsizei(count), GL_UNSIGNED_INT,
+                     vbo ? nullptr : entry->Elements.data());
+      glDisableClientState(GL_VERTEX_ARRAY);
+      ++g_StudioRenderStats.DrawCalls;
+      g_StudioRenderStats.Triangles += count / 3;
+    }
+    if (functions.Bind) {
+      functions.Bind(GL_ARRAY_BUFFER, 0);
+      functions.Bind(GL_ELEMENT_ARRAY_BUFFER, 0);
+    }
+    return;
+  }
+
+  glEnable(GL_LIGHTING);
+  glEnable(GL_LIGHT0);
+  glEnable(GL_NORMALIZE);
+  glEnable(GL_COLOR_MATERIAL);
+  glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+  GLfloat light[] = {-.4f, .8f, 1, 0}, ambient[] = {.25f, .25f, .3f, 1},
+          diffuse[] = {.85f, .85f, .85f, 1};
+  glLightfv(GL_LIGHT0, GL_POSITION, light);
+  glLightfv(GL_LIGHT0, GL_AMBIENT, ambient);
+  glLightfv(GL_LIGHT0, GL_DIFFUSE, diffuse);
+  if (functions.ClientTexture)
+    functions.ClientTexture(GL_TEXTURE0);
   glEnableClientState(GL_VERTEX_ARRAY);
   glEnableClientState(GL_NORMAL_ARRAY);
   glEnableClientState(GL_COLOR_ARRAY);

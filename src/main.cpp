@@ -1383,7 +1383,7 @@ int main(int argc, char* argv[]) {
             for(const auto& object:g_Objects)if(object.Visible){
               glPushMatrix();glTranslatef(object.Position[0],object.Position[1],object.Position[2]);
               glRotatef(object.Rotation[0],1,0,0);glRotatef(object.Rotation[1],0,1,0);glRotatef(object.Rotation[2],0,0,1);
-              glScalef(object.Scale[0],object.Scale[1],object.Scale[2]);RenderLitMesh(object);glPopMatrix();
+              glScalef(object.Scale[0],object.Scale[1],object.Scale[2]);RenderLitMesh(object, true);glPopMatrix();
             }
             g_SceneShadows.EndDepth();
           }
