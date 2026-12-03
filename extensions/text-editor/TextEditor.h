@@ -354,6 +354,7 @@ private:
 	void Render();
 
 	float mLineSpacing;
+	friend struct TextEditorTestAccess;
 	Lines mLines;
 	EditorState mState;
 	UndoBuffer mUndoBuffer;

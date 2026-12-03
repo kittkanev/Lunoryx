@@ -123,6 +123,7 @@ tests/render_parity_tests: tests/render_parity_tests.cpp src/render/material_ren
 
 .PHONY: test-render
 test-render: tests/render_parity_tests
+	mkdir -p build
 	SDL_VIDEODRIVER=offscreen LIBGL_ALWAYS_SOFTWARE=1 ./tests/render_parity_tests > build/render-parity-linux.csv
 
 build/weld_operation: benchmarks/weld_operation.cpp tests/reference_weld.h src/core/scene_tools.h src/core/mesh_modeling.h src/core/studio_mesh_types.h extensions/rust-kernels/kernels.h $(RUST_LIB)

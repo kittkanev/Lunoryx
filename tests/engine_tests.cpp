@@ -26,8 +26,10 @@ static void CheckLua(const char* script) {
 #include "v140_auth_regressions.h"
 #include "project_migration_tests.h"
 #include "easing_integration_tests.h"
+#include "text_editor_regressions.h"
 static int ThrowingBinding(lua_State*) { throw std::runtime_error("test exception"); }
 int main() {
+    TestTextEditorComments();
     TestPackageKey packageKey;
     InitLuaState();
     lua_register(g_LuaState, "throw_native", LuaBinding<ThrowingBinding>);
