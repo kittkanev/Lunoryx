@@ -714,6 +714,241 @@ inline void InsetIndividual(StudioMesh &m, const std::set<uint32_t> &selection,
   Triangulate(out);
   m = std::move(out);
 }
+// Planar, convex, edge-connected patch with one outside loop. Only the
+// perimeter receives a ring; selected faces retain their indices and share
+// the same remapped boundary vertices. Unsupported patches are not modified.
+inline void InsetRegion(StudioMesh &m, const std::set<uint32_t> &selection,
+                        double width) {
+  if (selection.empty() || !std::isfinite(width) || width <= 0 || width > 10000)
+    throw std::runtime_error("Select faces and enter a positive inset distance");
+  Check(m);
+  struct Side { uint32_t A, B, Face; bool Interior; };
+  std::map<uint64_t, Side> sides;
+  std::set<uint32_t> used;
+  std::map<uint32_t, std::vector<uint32_t>> neighbors;
+  size_t corners=0;
+  for (uint32_t face : selection) {
+    if (face >= m.Faces.size()) throw std::runtime_error("Invalid face selection");
+    const auto &polygon=m.Faces[face];
+    corners+=polygon.size();
+    if (corners > 8192) throw std::runtime_error("Region inset work budget exceeded");
+    for (size_t i=0;i<polygon.size();++i) {
+      const auto a=polygon[i], b=polygon[(i+1)%polygon.size()];
+      if (a==b) throw std::runtime_error("Region inset requires nonzero edges");
+      used.insert(a);
+      auto placed=sides.emplace(Edge(a,b),Side{a,b,face,false});
+      if (!placed.second) {
+        auto &other=placed.first->second;
+        if (other.Interior || other.Face==face || other.A!=b || other.B!=a)
+          throw std::runtime_error("Region inset requires a consistently wound manifold patch");
+        other.Interior=true;
+        neighbors[face].push_back(other.Face);
+        neighbors[other.Face].push_back(face);
+      }
+    }
+  }
+  std::set<uint32_t> reached{*selection.begin()};
+  std::vector<uint32_t> pending{*selection.begin()};
+  for (size_t i=0;i<pending.size();++i)
+    for (uint32_t next : neighbors[pending[i]])
+      if (reached.insert(next).second) pending.push_back(next);
+  if (reached.size()!=selection.size())
+    throw std::runtime_error("Region inset requires one edge-connected face selection");
+
+  std::map<uint32_t, Side> nextSide;
+  for (const auto &entry : sides)
+    if (!entry.second.Interior && !nextSide.emplace(entry.second.A,entry.second).second)
+      throw std::runtime_error("Region inset boundary branches");
+  if (nextSide.size()<3 || nextSide.size()>512)
+    throw std::runtime_error("Region inset requires an outside loop with 3 to 512 vertices");
+  std::vector<uint32_t> loop;
+  const uint32_t first=nextSide.begin()->first;
+  uint32_t at=first;
+  do {
+    const auto e=nextSide.find(at);
+    if (e==nextSide.end() || loop.size()>=nextSide.size())
+      throw std::runtime_error("Region inset boundary does not close");
+    loop.push_back(at);
+    at=e->second.B;
+  } while (at!=first);
+  if (loop.size()!=nextSide.size())
+    throw std::runtime_error("Region inset does not support holes");
+
+  size_t triangles=0;
+  for (const auto &face : m.Faces) triangles+=face.size()-2;
+  if (loop.size()>MAX_EDIT_VERTICES-m.Positions.size()/3 ||
+      loop.size()>400000-m.Faces.size() ||
+      loop.size()*2>MAX_EDIT_INDICES/3-triangles ||
+      corners*loop.size()>2000000)
+    throw std::runtime_error("Region inset exceeds mesh or work budget");
+
+  struct P { double X,Y; };
+  using V=std::array<double,3>;
+  const auto dot=[](const V &a,const V &b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];};
+  const auto cross3=[](const V &a,const V &b)->V {
+    return {{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]}};
+  };
+  const auto norm=[&](V a)->V {
+    const double n=std::sqrt(dot(a,a));
+    if (n<1e-14) throw std::runtime_error("Region inset requires a nondegenerate boundary");
+    for (double &x:a) x/=n;
+    return a;
+  };
+  const auto sub=[](P a,P b)->P {return {a.X-b.X,a.Y-b.Y};};
+  const auto cross=[](P a,P b){return a.X*b.Y-a.Y*b.X;};
+  const auto dot2=[](P a,P b){return a.X*b.X+a.Y*b.Y;};
+  const auto origin=Point(m,first);
+  const auto relative=[&](uint32_t index)->V {
+    const auto p=Point(m,index);
+    return {{double(p.x)-origin.x,double(p.y)-origin.y,double(p.z)-origin.z}};
+  };
+  V normal={{0,0,0}};
+  double scale=0;
+  for (size_t i=0;i<loop.size();++i) {
+    const auto a=relative(loop[i]), b=relative(loop[(i+1)%loop.size()]);
+    const auto delta=cross3(a,b);
+    for (size_t k=0;k<3;++k) normal[k]+=delta[k];
+    scale=std::max(scale,std::sqrt(dot(a,a)));
+  }
+  normal=norm(normal);
+  const auto u=norm(relative(loop[1])), v=cross3(normal,u);
+  const double eps=std::max(1e-10,scale*1e-6);
+  std::map<uint32_t,P> source;
+  for (uint32_t vertex : used) {
+    const auto p=relative(vertex);
+    if (std::abs(dot(normal,p))>eps)
+      throw std::runtime_error("Region inset requires coplanar faces");
+    source.emplace(vertex,P{dot(p,u),dot(p,v)});
+  }
+  std::vector<P> outer, inward, inner;
+  for (uint32_t vertex : loop) outer.push_back(source.at(vertex));
+  for (size_t i=0;i<loop.size();++i) {
+    const P e=sub(outer[(i+1)%loop.size()],outer[i]);
+    const double length=std::hypot(e.X,e.Y);
+    if (length<=eps) throw std::runtime_error("Region inset requires nonzero boundary edges");
+    inward.push_back({-e.Y/length,e.X/length});
+    for (const auto &p : source)
+      if (dot2(inward.back(),sub(p.second,outer[i])) < -eps)
+        throw std::runtime_error("Region inset requires a convex outside boundary");
+  }
+
+  struct SampleTriangle { uint32_t Indices[3]; P Origin, U, V; double Area; };
+  std::vector<SampleTriangle> samples;
+  if (!m.UV.empty() || !m.Colors.empty()) {
+    // Use the same triangle mapping as the source mesh. A fan can change
+    // interpolation on a quad with non-affine UVs or vertex colors.
+    StudioMesh selectedMesh;
+    selectedMesh.Positions=m.Positions;
+    for (uint32_t face : selection) selectedMesh.Faces.push_back(m.Faces[face]);
+    Triangulate(selectedMesh);
+    for (size_t i=0;i<selectedMesh.Indices.size();i+=3) {
+      const auto a=selectedMesh.Indices[i], b=selectedMesh.Indices[i+1], c=selectedMesh.Indices[i+2];
+      const P origin2=source.at(a), du=sub(source.at(b),origin2), dv=sub(source.at(c),origin2);
+      const double area=cross(du,dv);
+      if (area<=eps*eps) throw std::runtime_error("Region inset requires wound source triangles");
+      samples.push_back({{a,b,c},origin2,du,dv,area});
+    }
+  }
+
+  StudioMesh out=m;
+  out.Normals.clear();
+  std::map<uint32_t,uint32_t> remap;
+  std::map<uint32_t,P> finalPoints=source;
+  for (size_t i=0;i<loop.size();++i) {
+    const P a=inward[(i+loop.size()-1)%loop.size()], b=inward[i];
+    const double denom=1+dot2(a,b);
+    if (denom<=1e-10) throw std::runtime_error("Region inset boundary corner is too sharp");
+    const P p={outer[i].X+width*(a.X+b.X)/denom,outer[i].Y+width*(a.Y+b.Y)/denom};
+    for (size_t j=0;j<loop.size();++j)
+      if (dot2(inward[j],sub(p,outer[j]))+eps < width)
+        throw std::runtime_error("Region inset is too large for this boundary");
+    const Vec3 point={float(origin.x+u[0]*p.X+v[0]*p.Y),
+                      float(origin.y+u[1]*p.X+v[1]*p.Y),
+                      float(origin.z+u[2]*p.X+v[2]*p.Y)};
+    const V stored={{double(point.x)-origin.x,double(point.y)-origin.y,double(point.z)-origin.z}};
+    const P q={dot(stored,u),dot(stored,v)};
+    if (dot2(inward[i],sub(q,outer[i]))<=eps)
+      throw std::runtime_error("Region inset is too small at mesh precision");
+    inner.push_back(q);
+    const auto id=uint32_t(out.Positions.size()/3);
+    remap.emplace(loop[i],id);
+    finalPoints.emplace(id,q);
+    out.Positions.insert(out.Positions.end(),{point.x,point.y,point.z});
+
+    if (!m.UV.empty() || !m.Colors.empty()) {
+      bool found=false;
+      for (const auto &sample : samples) {
+        const P d=sub(p,sample.Origin);
+        const double wb=cross(d,sample.V)/sample.Area, wc=cross(sample.U,d)/sample.Area;
+        double w[]={1.0-wb-wc,wb,wc};
+        if (std::min({w[0],w[1],w[2]}) < -1e-8) continue;
+        double sum=0;
+        for (double &weight : w) {weight=std::max(0.0,weight);sum+=weight;}
+        const auto interpolate=[&](const std::vector<float> &from,std::vector<float> &to,size_t channels) {
+          if (from.empty()) return;
+          for (size_t c=0;c<channels;++c) {
+            double value=0;
+            for (size_t k=0;k<3;++k) value+=w[k]/sum*from[size_t(sample.Indices[k])*channels+c];
+            to.push_back(float(value));
+          }
+        };
+        interpolate(m.UV,out.UV,2);
+        interpolate(m.Colors,out.Colors,3);
+        found=true;
+        break;
+      }
+      if (!found) throw std::runtime_error("Region inset could not interpolate the source attributes");
+    }
+  }
+  const auto mapVertex=[&](uint32_t i){
+    const auto found=remap.find(i);
+    return found==remap.end()?i:found->second;
+  };
+  for (size_t i=0;i<loop.size();++i) {
+    const size_t j=(i+1)%loop.size();
+    if (dot2(sub(inner[j],inner[i]),sub(outer[j],outer[i]))<=
+        eps*std::hypot(outer[j].X-outer[i].X,outer[j].Y-outer[i].Y))
+      throw std::runtime_error("Region inset collapses a boundary edge");
+  }
+  for (uint32_t index : selection) {
+    auto &face=out.Faces[index];
+    for (uint32_t &vertex : face) vertex=mapVertex(vertex);
+    // Keep every original center cell well wound; do not silently invert a
+    // cell because an unchanged interior vertex blocks a large inset.
+    const auto &old=m.Faces[index];
+    const auto checkTurns=[&](const std::vector<uint32_t> &polygon,const std::map<uint32_t,P> &points){
+      for (size_t j=0;j<polygon.size();++j) {
+        const P a=points.at(polygon[j]), b=points.at(polygon[(j+1)%polygon.size()]);
+        const P c=points.at(polygon[(j+2)%polygon.size()]);
+        if (cross(sub(b,a),sub(c,b)) < -eps*eps)
+          throw std::runtime_error("Region inset requires convex source and center faces");
+      }
+    };
+    checkTurns(old,source);
+    checkTurns(face,finalPoints);
+    const P orig=source.at(old[0]), adjusted=finalPoints.at(face[0]);
+    for (size_t j=1;j+1<face.size();++j) {
+      if (cross(sub(source.at(old[j]),orig),sub(source.at(old[j+1]),orig))<=eps*eps)
+        throw std::runtime_error("Region inset currently requires convex source faces");
+      if (cross(sub(finalPoints.at(face[j]),adjusted),sub(finalPoints.at(face[j+1]),adjusted))<=eps*eps)
+        throw std::runtime_error("Region inset would invert a center face");
+    }
+  }
+  for (size_t i=0;i<loop.size();++i) {
+    const uint32_t a=loop[i], b=loop[(i+1)%loop.size()];
+    out.Faces.push_back({a,b,mapVertex(b),mapVertex(a)});
+    if (!m.FaceMaterials.empty())
+      out.FaceMaterials.push_back(m.FaceMaterials[nextSide.at(a).Face]);
+  }
+  for (uint64_t &seam : out.Seams) {
+    const auto found=sides.find(seam);
+    if (found!=sides.end() && found->second.Interior)
+      seam=Edge(mapVertex(found->second.A),mapVertex(found->second.B));
+  }
+  Check(out);
+  Triangulate(out);
+  m=std::move(out);
+}
 inline void DeleteElements(StudioMesh &m, const std::set<uint32_t> &selected,
                            int mode) {
   std::vector<std::vector<uint32_t>> faces;

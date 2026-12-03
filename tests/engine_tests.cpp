@@ -241,7 +241,7 @@ int main() {
     CheckEasingIntegration();
     // Exercise the same queued operation as the panel button, through
     // history and the native project writer/reader.
-    {
+    for (bool region : {false,true}) {
         const char* path = "tests/inset-roundtrip.lunoryx";
         std::remove(path);
         InitializeStudio();
@@ -264,7 +264,7 @@ int main() {
         SelectAllViewport(false);
         assert(g_Modeling.Selected == std::set<uint32_t>{0});
         g_ObjectHistory.Clear();
-        QueueInsetSelectedFaces(.2f);
+        QueueInsetSelectedFaces(.2f,region);
         assert(g_ModelBusy);
         g_ModelJob.wait();
         PollModelJob();
@@ -282,5 +282,6 @@ int main() {
         std::remove(path);
         std::cout << "PASS: queued face inset, undo, redo and project reopen\n";
     }
+    std::cout << "PASS: integrated connected inset, undo, redo and project reopen\n";
     std::cout << "PASS: Lua bounds, stack recovery, hostile metamethods, GLB buffer round trip\n";
 }

@@ -57,8 +57,81 @@ static void TestInset() {
                before.FaceMaterials==bad.FaceMaterials && before.Seams==bad.Seams);
     }
 }
+static void TestInsetRegion() {
+    StudioMesh original;
+    original.Positions={0,0,0, 1,0,0, 2,0,0, 0,1,0, 1,1,0, 2,1,0};
+    original.Faces={{0,1,4,3},{1,2,5,4}};
+    original.FaceMaterials={1,2};
+    original.Seams={Model::Edge(0,1),Model::Edge(1,4)};
+    for(size_t i=0;i<original.Positions.size();i+=3){
+        const float u=original.Positions[i]*.5f,v=original.Positions[i+1];
+        original.UV.insert(original.UV.end(),{u,v});
+        original.Colors.insert(original.Colors.end(),{u,v,1});
+    }
+    Model::Triangulate(original);
+    auto region=original;
+    Model::InsetRegion(region,{0,1},.2);
+    assert(region.Positions.size()/3==12 && region.Faces.size()==8);
+    assert(region.Faces[0][1]==region.Faces[1][0]);
+    assert(region.Faces[0][2]==region.Faces[1][3]);
+    assert((region.FaceMaterials==std::vector<uint32_t>{1,2,1,2,2,2,1,1}));
+    assert(std::count(region.Seams.begin(),region.Seams.end(),Model::Edge(0,1))==1);
+    assert(std::count(region.Seams.begin(),region.Seams.end(),Model::Edge(1,4))==0);
+    assert(std::count(region.Seams.begin(),region.Seams.end(),Model::Edge(region.Faces[0][1],region.Faces[0][2]))==1);
+    assert(std::equal(original.Positions.begin(),original.Positions.end(),region.Positions.begin()));
+    for(size_t i=6;i<12;++i){
+        const auto v=Model::Point(region,uint32_t(i));
+        assert(std::abs(region.UV[i*2]-.5f*v.x)<1e-6f && std::abs(region.UV[i*2+1]-v.y)<1e-6f);
+        assert(std::abs(region.Colors[i*3]-.5f*v.x)<1e-6f && std::abs(region.Colors[i*3+1]-v.y)<1e-6f);
+    }
+    double area=0;
+    for(size_t i=0;i<region.Indices.size();i+=3){
+        auto a=Model::Point(region,region.Indices[i]), b=Model::Point(region,region.Indices[i+1]), c=Model::Point(region,region.Indices[i+2]);
+        const float z=Cross(Subtract(b,a),Subtract(c,a)).z;
+        assert(z>0);area+=z*.5;
+    }
+    assert(std::abs(area-2.)<1e-6);
+    StudioMesh nonlinear;
+    nonlinear.Positions={0,0,0, 1,0,0, 1,1,0, 0,1,0};
+    nonlinear.Faces={{0,1,2,3}};
+    nonlinear.UV={0,0, 1,0, 0,1, 0,1};
+    Model::Triangulate(nonlinear);
+    Model::InsetRegion(nonlinear,{0},.2);
+    assert(std::abs(nonlinear.UV[8]-.2f)<1e-6f); // Original ear, not a diagonal fan.
+    auto reversed=original;
+    for(auto &face:reversed.Faces) std::reverse(face.begin(),face.end());
+    Model::InsetRegion(reversed,{0,1},.2);
+    assert(reversed.Faces.size()==8);
+    auto rejects=[](StudioMesh input,const std::set<uint32_t>& selection,double width) {
+        const auto before=input;
+        bool rejected=false;
+        try {Model::InsetRegion(input,selection,width);}
+        catch(const std::runtime_error&){rejected=true;}
+        assert(rejected && input.Positions==before.Positions && input.Indices==before.Indices &&
+               input.Faces==before.Faces && input.UV==before.UV && input.Colors==before.Colors &&
+               input.FaceMaterials==before.FaceMaterials && input.Seams==before.Seams);
+    };
+    rejects(original,{0,1},.5);
+    auto tilted=original;tilted.Positions[5*3+2]=.2f;
+    rejects(tilted,{0,1},.2);
+    auto disconnected=original;disconnected.Faces[1]={1,2,5};
+    rejects(disconnected,{0,1},.2);
+    auto concave=original;concave.Positions[4*3+1]=.5f;
+    rejects(concave,{0,1},.2);
+    StudioMesh grid;
+    for(uint32_t y=0;y<4;++y)
+        for(uint32_t x=0;x<4;++x)grid.Positions.insert(grid.Positions.end(),{float(x),float(y),0.f});
+    for(uint32_t y=0;y<3;++y)
+        for(uint32_t x=0;x<3;++x){const uint32_t i=y*4+x;grid.Faces.push_back({i,i+1,i+5,i+4});}
+    rejects(grid,{0,1,2,3,5,6,7,8},.2);
+    auto center=grid;
+    Model::InsetRegion(center,{0,1,2,3,4,5,6,7,8},.2);
+    assert(center.Faces.size()==21 && center.Faces[4]==grid.Faces[4]); // Interior vertices stay put.
+    std::cout << "PASS: connected inset, shared edge, material borders, UVs and invalid boundaries\n";
+}
 int main(){
     TestInset();
+    TestInsetRegion();
     GameObject cube("Cube");auto mesh=Model::FromObject(cube);Model::Polygonize(mesh);assert(mesh.Faces.size()==6);Model::ToObject(cube,mesh);assert(std::abs(Volume(cube)-1)<1e-6);
     auto original=cube;StudioModifier array;array.Type=StudioModifier::Array;array.Offset[0]=2;Model::AddModifier(cube,array);assert(cube.Faces.size()==12&&cube.BaseMesh.Faces.size()==6);Model::ApplyModifiers(cube);assert(cube.Modifiers.empty());
     GameObject other("Other");other.Position[0]=.5f;auto u=Model::Boolean(original,other,0),d=Model::Boolean(original,other,1),i=Model::Boolean(original,other,2);assert(std::abs(Volume(u)-1.5)<1e-5&&std::abs(Volume(d)-.5)<1e-5&&std::abs(Volume(i)-.5)<1e-5);
