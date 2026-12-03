@@ -85,6 +85,16 @@ QueueSelectedMesh(const std::function<void(GameObject &)> &operation) {
     throw std::runtime_error("Selected object no longer exists");
   });
 }
+static void QueueInsetSelectedFaces(float width) {
+  if (!g_Modeling.Edit || g_Modeling.Mode != 2 || g_Modeling.Selected.empty())
+    return;
+  const auto selected = g_Modeling.Selected;
+  QueueSelectedMesh([selected, width](GameObject &object) {
+    auto mesh = Model::Editable(object);
+    Model::InsetIndividual(mesh, selected, width);
+    Model::SetEditable(object, std::move(mesh));
+  });
+}
 static std::set<uint32_t> SelectedModelVertices(const StudioMesh &m) {
   std::set<uint32_t> vertices;
   if (g_Modeling.Mode == 0)
@@ -114,8 +124,13 @@ static void SelectAllViewport(bool deselect) {
   if(!g_Modeling.Edit){for(auto& o:g_Objects)o.Selected=!deselect&&o.Visible;g_SelectedObjectIndex=-1;for(size_t i=0;i<g_Objects.size();++i)if(g_Objects[i].Selected)g_SelectedObjectIndex=int(i);return;}
   g_Modeling.Selected.clear();if(deselect||g_SelectedObjectIndex<0||size_t(g_SelectedObjectIndex)>=g_Objects.size())return;
   auto m=Model::Editable(g_Objects[size_t(g_SelectedObjectIndex)]);
-  std::set<uint64_t> edges;for(const auto& f:m.Faces)for(size_t i=0;i<f.size();++i)edges.insert(Model::Edge(f[i],f[(i+1)%f.size()]));
-  size_t count=g_Modeling.Mode==0?m.Positions.size()/3:(g_Modeling.Mode==1?edges.size():m.Faces.size());
+  size_t count=g_Modeling.Mode==0?m.Positions.size()/3:m.Faces.size();
+  if(g_Modeling.Mode==1){
+    std::set<uint64_t> edges;
+    for(const auto& f:m.Faces)for(size_t i=0;i<f.size();++i)
+      edges.insert(Model::Edge(f[i],f[(i+1)%f.size()]));
+    count=edges.size();
+  }
   for(uint32_t i=0;i<count;++i)g_Modeling.Selected.insert(i);
 }
 static void RenderModelTools() {
@@ -136,21 +151,12 @@ static void RenderModelTools() {
       if (ImGui::Combo("Selection", &g_Modeling.Mode, modes, 3))
         g_Modeling.Selected.clear();
       ImGui::Text("Selected: %d", int(g_Modeling.Selected.size()));
-      if (ImGui::Button("Select all")) {
-        if (g_SelectedObjectIndex >= 0 &&
-            size_t(g_SelectedObjectIndex) < g_Objects.size()) {
-          auto m = Model::Editable(g_Objects[size_t(g_SelectedObjectIndex)]);
-          size_t n = g_Modeling.Mode == 0   ? m.Positions.size() / 3
-                     : g_Modeling.Mode == 1 ? g_Modeling.Edges.size()
-                                            : m.Faces.size();
-          for (uint32_t v = 0; v < n; ++v)
-            g_Modeling.Selected.insert(v);
-        }
-      }
+      if (ImGui::Button("Select all"))
+        SelectAllViewport(false);
       ImGui::SameLine();
       if (ImGui::Button("Deselect"))
         g_Modeling.Selected.clear();
-      static float offset[3] = {0, .1f, 0}, extrude = .25f, weld = .001f;
+      static float offset[3] = {0, .1f, 0}, extrude = .25f, inset = .1f, weld = .001f;
       ImGui::DragFloat3("Element offset", offset, .01f);
       if (ImGui::Button("Move elements")) {
         auto m = Model::Editable(g_Objects[size_t(g_SelectedObjectIndex)]);
@@ -174,6 +180,15 @@ static void RenderModelTools() {
           Model::Extrude(m, selected, extrude);
           Model::SetEditable(o, std::move(m));
         });
+      ImGui::DragFloat("Inset distance", &inset, .01f, .0001f, 100, "%.4f");
+      ImGui::BeginDisabled(selected.empty());
+      if (ImGui::Button("Inset individual faces"))
+        QueueInsetSelectedFaces(inset);
+      ImGui::EndDisabled();
+      ImGui::SameLine();
+      ImGui::TextDisabled("(?)");
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Create an equal-width border inside each selected convex, planar face.");
       ImGui::EndDisabled();
       if (ImGui::Button("Delete elements")) {
         int mode = g_Modeling.Mode;
@@ -324,13 +339,15 @@ static void DrawModelSelection(float distance, float pitch, float yaw,
   auto m = Model::Editable(o);
   if (m.Positions.empty())
     return;
-  std::set<uint64_t> edges;
   g_Modeling.Edges.clear();
-  for (const auto &f : m.Faces)
-    for (size_t i = 0; i < f.size(); ++i)
-      edges.insert(Model::Edge(f[i], f[(i + 1) % f.size()]));
-  for (auto e : edges)
-    g_Modeling.Edges.push_back({uint32_t(e >> 32), uint32_t(e)});
+  if (g_Modeling.Mode == 1) {
+    std::set<uint64_t> edges;
+    for (const auto &f : m.Faces)
+      for (size_t i = 0; i < f.size(); ++i)
+        edges.insert(Model::Edge(f[i], f[(i + 1) % f.size()]));
+    for (auto e : edges)
+      g_Modeling.Edges.push_back({uint32_t(e >> 32), uint32_t(e)});
+  }
   StudioMatrix view, projection;
   StudioCameraMatrices(
       distance, pitch, yaw, target, g_Studio.SceneSize.x / g_Studio.SceneSize.y,

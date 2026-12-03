@@ -558,6 +558,162 @@ inline void Extrude(StudioMesh &m, const std::set<uint32_t> &selection,
   Compact(out);
   m = std::move(out);
 }
+// Offset each face independently in object space. Its outside edges survive
+// unchanged (including seams); the old face index identifies the new center.
+inline void InsetIndividual(StudioMesh &m, const std::set<uint32_t> &selection,
+                            double width) {
+  if (selection.empty() || !std::isfinite(width) || width <= 0 || width > 10000)
+    throw std::runtime_error("Select faces and enter a positive inset distance");
+  Check(m);
+  size_t added = 0, triangles = 0;
+  for (const auto &face : m.Faces)
+    triangles += face.size() - 2;
+  for (uint32_t fi : selection) {
+    if (fi >= m.Faces.size())
+      throw std::runtime_error("Invalid face selection");
+    const size_t count = m.Faces[fi].size();
+    if (count > 256 || added + count > 32768)
+      throw std::runtime_error("Inset work budget exceeded");
+    added += count;
+  }
+  if (added > MAX_EDIT_VERTICES - m.Positions.size() / 3 ||
+      added > 400000 - m.Faces.size() ||
+      added * 2 > MAX_EDIT_INDICES / 3 - triangles)
+    throw std::runtime_error("Inset exceeds mesh budget");
+
+  struct P { double x, y; };
+  using V = std::array<double, 3>;
+  const auto dot = [](const V &a, const V &b) {
+    return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  };
+  const auto cross3 = [](const V &a, const V &b) -> V {
+    return {{a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]}};
+  };
+  const auto minus = [](P a, P b) -> P { return {a.x-b.x, a.y-b.y}; };
+  const auto cross = [](P a, P b) { return a.x*b.y-a.y*b.x; };
+  const auto dot2 = [](P a, P b) { return a.x*b.x+a.y*b.y; };
+  const auto unit = [&dot](V a) -> V {
+    const double n = std::sqrt(dot(a, a));
+    if (n < 1e-14)
+      throw std::runtime_error("Inset requires a nondegenerate face");
+    for (double &x : a)
+      x /= n;
+    return a;
+  };
+  StudioMesh out = m;
+  out.Normals.clear(); // Triangulation regenerates normals after topology changes.
+  for (uint32_t fi : selection) {
+    const auto &face = m.Faces[fi];
+    const size_t n = face.size();
+    const auto origin = Point(m, face[0]);
+    std::vector<V> points;
+    for (uint32_t index : face) {
+      const auto p = Point(m, index);
+      points.push_back({{double(p.x)-origin.x, double(p.y)-origin.y,
+                         double(p.z)-origin.z}});
+    }
+    const auto u = unit(points[1]);
+    V normal = {{0, 0, 0}};
+    double scale = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const auto part = cross3(points[i], points[(i+1)%n]);
+      for (size_t j = 0; j < 3; ++j)
+        normal[j] += part[j];
+      scale = std::max(scale, std::sqrt(dot(points[i], points[i])));
+    }
+    normal = unit(normal);
+    const auto v = cross3(normal, u);
+    const double eps = std::max(1e-10, scale * 1e-6);
+    std::vector<P> face2, inward, inset;
+    for (const auto &p : points) {
+      if (std::abs(dot(normal, p)) > eps)
+        throw std::runtime_error("Inset requires planar faces");
+      face2.push_back({dot(p, u), dot(p, v)});
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const P e = minus(face2[(i+1)%n], face2[i]);
+      const double len = std::hypot(e.x,e.y);
+      if (len <= eps)
+        throw std::runtime_error("Inset requires nonzero edges");
+      inward.push_back({-e.y/len,e.x/len});
+      for (size_t j = 0; j < n; ++j)
+        if (j != i && j != (i+1)%n &&
+            dot2(inward.back(), minus(face2[j], face2[i])) <= eps)
+          throw std::runtime_error("Inset currently requires convex faces without collinear corners");
+    }
+    // Intersect consecutive unit-normal offset lines; require that every new
+    // corner remains within the full inward offset polygon.
+    for (size_t i = 0; i < n; ++i) {
+      const P a = inward[(i+n-1)%n], b = inward[i];
+      const double denom = 1 + dot2(a, b);
+      if (denom <= 1e-10)
+        throw std::runtime_error("Inset corner is too sharp");
+      const P p = {face2[i].x+width*(a.x+b.x)/denom,
+                   face2[i].y+width*(a.y+b.y)/denom};
+      const Vec3 point = {float(origin.x+u[0]*p.x+v[0]*p.y),
+                          float(origin.y+u[1]*p.x+v[1]*p.y),
+                          float(origin.z+u[2]*p.x+v[2]*p.y)};
+      const V actual = {{double(point.x)-origin.x, double(point.y)-origin.y,
+                         double(point.z)-origin.z}};
+      const P q = {dot(actual,u), dot(actual,v)};
+      if (dot2(inward[i], minus(q,face2[i])) <= eps)
+        throw std::runtime_error("Inset is too small at mesh precision");
+      for (size_t j = 0; j < n; ++j)
+        if (dot2(inward[j], minus(p,face2[j])) + eps < width)
+          throw std::runtime_error("Inset is too large for a selected face");
+      inset.push_back(q);
+      out.Positions.insert(out.Positions.end(),{point.x,point.y,point.z});
+      // Interpolate corner data inside the convex source face using a fan.
+      if (!m.UV.empty() || !m.Colors.empty()) {
+        size_t j = 1;
+        double weights[3] = {};
+        for (; j+1 < n; ++j) {
+          const P x = minus(face2[j],face2[0]), y = minus(face2[j+1],face2[0]);
+          const P d = minus(p,face2[0]);
+          const double area = cross(x,y);
+          weights[1] = cross(d,y)/area;
+          weights[2] = cross(x,d)/area;
+          weights[0] = 1-weights[1]-weights[2];
+          if (std::min({weights[0],weights[1],weights[2]}) >= -1e-8)
+            break;
+        }
+        if (j+1 == n)
+          throw std::runtime_error("Inset could not interpolate face attributes");
+        const uint32_t indices[3] = {face[0],face[j],face[j+1]};
+        double total = 0;
+        for (double &w : weights) { w = std::max(0.0, w); total += w; }
+        const auto append = [&](const std::vector<float> &source,
+                                std::vector<float> &dest, size_t components) {
+          if (source.empty()) return;
+          for (size_t c = 0; c < components; ++c) {
+            double value = 0;
+            for (size_t k = 0; k < 3; ++k)
+              value += weights[k] / total * source[size_t(indices[k])*components+c];
+            dest.push_back(float(value));
+          }
+        };
+        append(m.UV, out.UV, 2);
+        append(m.Colors, out.Colors, 3);
+      }
+    }
+    std::vector<uint32_t> center;
+    const auto base = uint32_t(out.Positions.size()/3-n);
+    for (size_t i = 0; i < n; ++i) {
+      const size_t next = (i+1)%n;
+      const P edge = minus(face2[next],face2[i]), inner = minus(inset[next],inset[i]);
+      if (dot2(edge,inner) <= eps*std::hypot(edge.x,edge.y))
+        throw std::runtime_error("Inset collapses a selected face");
+      center.push_back(base+uint32_t(i));
+      out.Faces.push_back({face[i],face[next],base+uint32_t(next),base+uint32_t(i)});
+      if (!m.FaceMaterials.empty())
+        out.FaceMaterials.push_back(m.FaceMaterials[fi]);
+    }
+    out.Faces[fi] = std::move(center);
+  }
+  Check(out);
+  Triangulate(out);
+  m = std::move(out);
+}
 inline void DeleteElements(StudioMesh &m, const std::set<uint32_t> &selected,
                            int mode) {
   std::vector<std::vector<uint32_t>> faces;

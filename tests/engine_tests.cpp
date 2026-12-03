@@ -239,5 +239,48 @@ int main() {
     CheckV140PackageAuthentication();
     CheckProjectMigration();
     CheckEasingIntegration();
+    // Exercise the same queued operation as the panel button, through
+    // history and the native project writer/reader.
+    {
+        const char* path = "tests/inset-roundtrip.lunoryx";
+        std::remove(path);
+        InitializeStudio();
+        g_PhysicsRunning = false;
+        g_Objects = {GameObject("Inset integration")};
+        auto& object = g_Objects[0];
+        object.Selected = true;
+        object.Materials.resize(2);
+        StudioMesh plane;
+        plane.Positions = {0,0,0, 1,0,0, 1,1,0, 0,1,0};
+        plane.Faces = {{0,1,2,3}};
+        plane.UV = {0,0, 1,0, 1,1, 0,1};
+        plane.FaceMaterials = {1};
+        plane.Seams = {Model::Edge(0,1)};
+        Model::SetEditable(object, plane);
+        g_SelectedObjectIndex = 0;
+        g_Modeling = ModelingState();
+        g_Modeling.Edit = true;
+        g_Modeling.Mode = 2;
+        SelectAllViewport(false);
+        assert(g_Modeling.Selected == std::set<uint32_t>{0});
+        g_ObjectHistory.Clear();
+        QueueInsetSelectedFaces(.2f);
+        assert(g_ModelBusy);
+        g_ModelJob.wait();
+        PollModelJob();
+        assert(!g_ModelBusy && g_Modeling.Selected.empty());
+        const auto inset = Model::Editable(g_Objects[0]);
+        assert(inset.Faces.size() == 5 && inset.FaceMaterials == std::vector<uint32_t>(5,1));
+        assert(g_ObjectHistory.Undo(g_Objects) && Model::Editable(g_Objects[0]).Faces == plane.Faces);
+        assert(g_ObjectHistory.Redo(g_Objects) && Model::Editable(g_Objects[0]).Faces == inset.Faces);
+        assert(SaveStudioProject(path));
+        g_Objects.clear();
+        assert(LoadStudioProject(path));
+        const auto reopened = Model::Editable(g_Objects[0]);
+        assert(reopened.Faces == inset.Faces && reopened.UV == inset.UV &&
+               reopened.FaceMaterials == inset.FaceMaterials && reopened.Seams == plane.Seams);
+        std::remove(path);
+        std::cout << "PASS: queued face inset, undo, redo and project reopen\n";
+    }
     std::cout << "PASS: Lua bounds, stack recovery, hostile metamethods, GLB buffer round trip\n";
 }

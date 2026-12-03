@@ -32,9 +32,16 @@ struct ShadowStub {
 static ShadowStub g_SceneShadows;
 #define LUNORYX_RENDER_PARITY_TEST
 static bool FailTextureUpload=false;
+static bool ExpectTightUpload=false;
 static GLuint LastTexture=0;
 static void TestGenTextures(GLsizei count,GLuint* textures){glGenTextures(count,textures);if(count)LastTexture=textures[0];}
 static void TestTexImage2D(GLenum target,GLint level,GLint internal,GLsizei width,GLsizei height,GLint border,GLenum format,GLenum type,const void* data){
+  if(ExpectTightUpload){
+    GLint alignment=0,rowLength=0,skipRows=0,skipPixels=0;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT,&alignment);glGetIntegerv(GL_UNPACK_ROW_LENGTH,&rowLength);
+    glGetIntegerv(GL_UNPACK_SKIP_ROWS,&skipRows);glGetIntegerv(GL_UNPACK_SKIP_PIXELS,&skipPixels);
+    assert(alignment==1 && rowLength==0 && skipRows==0 && skipPixels==0);
+  }
   if(FailTextureUpload){FailTextureUpload=false;throw std::bad_alloc();}
   glTexImage2D(target,level,internal,width,height,border,format,type,data);
 }
@@ -45,7 +52,7 @@ static void TestTexImage2D(GLenum target,GLint level,GLint internal,GLsizei widt
 #undef glTexImage2D
 #include "render_cache_regressions.h"
 
-static void Draw(const GameObject &object, bool cached) {
+static void Draw(const GameObject &object, bool cached, bool depthOnly = false) {
   BeginStudioRenderFrame();
   glViewport(0, 0, 256, 256);
   glClearColor(.1f, .2f, .3f, 1);
@@ -59,9 +66,9 @@ static void Draw(const GameObject &object, bool cached) {
   glRotatef(30, 1, 0, 0);
   glRotatef(20, 0, 1, 0);
   if (cached)
-    RenderLitMesh(object);
+    RenderLitMesh(object, depthOnly);
   else
-    RenderLitMeshLegacy(object);
+    RenderLitMeshLegacy(object, depthOnly);
   glFinish();
   EndStudioRenderFrame();
   assert(glGetError() == GL_NO_ERROR);
@@ -88,7 +95,38 @@ static void ForceClientArrays() {
   StudioGeometry::g_Functions.Gen = nullptr;
   EndStudioRenderFrame();
 }
+static void TextureUploadStateTest() {
+  ClearStudioTextures();
+  GLuint sentinel=0;
+  glGenTextures(1,&sentinel);glBindTexture(GL_TEXTURE_2D,sentinel);
+  glPixelStorei(GL_UNPACK_ALIGNMENT,8);glPixelStorei(GL_UNPACK_ROW_LENGTH,7);
+  glPixelStorei(GL_UNPACK_SKIP_ROWS,1);glPixelStorei(GL_UNPACK_SKIP_PIXELS,2);
+  ExpectTightUpload=true;
+  StudioMaterial valid;valid.Texture="tight-rgba";
+  assert(StudioTexture(valid));
+  StudioMaterial failing;failing.Texture="allocation-failure";
+  FailTextureUpload=true;assert(!StudioTexture(failing));
+  ExpectTightUpload=false;
+  GLint binding=0,alignment=0,rowLength=0,skipRows=0,skipPixels=0;
+  glGetIntegerv(GL_TEXTURE_BINDING_2D,&binding);glGetIntegerv(GL_UNPACK_ALIGNMENT,&alignment);
+  glGetIntegerv(GL_UNPACK_ROW_LENGTH,&rowLength);glGetIntegerv(GL_UNPACK_SKIP_ROWS,&skipRows);
+  glGetIntegerv(GL_UNPACK_SKIP_PIXELS,&skipPixels);
+  assert(GLuint(binding)==sentinel && alignment==8 && rowLength==7 && skipRows==1 && skipPixels==2);
+  glPixelStorei(GL_UNPACK_ALIGNMENT,4);glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
+  glPixelStorei(GL_UNPACK_SKIP_ROWS,0);glPixelStorei(GL_UNPACK_SKIP_PIXELS,0);
+  glBindTexture(GL_TEXTURE_2D,0);glDeleteTextures(1,&sentinel);
+  ClearStudioTextures();
+}
+
+static std::vector<float> DepthPixels() {
+  std::vector<float> result(256*256);
+  glReadPixels(0,0,256,256,GL_DEPTH_COMPONENT,GL_FLOAT,result.data());
+  assert(glGetError()==GL_NO_ERROR);
+  return result;
+}
+
 static void ParityTests() {
+  TextureUploadStateTest();
   {
     StudioMaterial failing;failing.Texture="failed-upload";FailTextureUpload=true;
     assert(StudioTexture(failing)==0&&!glIsTexture(LastTexture)&&g_TextureCacheBytes==0);
@@ -114,7 +152,7 @@ static void ParityTests() {
   a.Color[0] = .5f;
   b.Color[1] = .2f;
   object.Materials = {a, b};
-  for (int scenario = 0; scenario < 4; ++scenario) {
+  for (int scenario = 0; scenario < 5; ++scenario) {
     if (scenario == 1)
       mesh.Normals.clear();
     if (scenario == 2)
@@ -122,6 +160,10 @@ static void ParityTests() {
     if (scenario == 3) {
       mesh.Positions[0] += .2f;
       object.Color[1] = .3f;
+    }
+    if (scenario == 4) {
+      mesh.UV.clear();
+      glTexCoord2f(.5f, .5f); // state left by a different legacy mesh
     }
     Model::ToObject(object, mesh);
     ClearStudioGeometry();
@@ -136,6 +178,26 @@ static void ParityTests() {
     assert(!g_StudioRenderStats.VBO && g_StudioRenderStats.DrawCalls == 2);
     ClearStudioGeometry();
   }
+  // A shadow pass must use the same positions and depth without loading
+  // any materials. It should submit all material groups in a single draw.
+  ClearStudioTextures();
+  a.Texture="depth-unneeded-a";b.Texture="depth-unneeded-b";
+  object.Materials={a,b};
+  Draw(object,true);
+  auto litDepth=DepthPixels();
+  assert(g_StudioRenderStats.DrawCalls==2 && !g_TextureCache.empty());
+  assert(std::any_of(litDepth.begin(),litDepth.end(),[](float depth){return depth<.99f;}));
+  ClearStudioTextures();
+  for (bool cached : {true,false}) {
+    Draw(object,cached,true);
+    auto actual=DepthPixels();
+    for(size_t i=0;i<actual.size();++i)assert(std::abs(actual[i]-litDepth[i])<1e-6f);
+    assert(g_StudioRenderStats.DrawCalls==1 && g_TextureCache.empty());
+  }
+  ForceClientArrays();
+  Draw(object,true,true);
+  assert(!g_StudioRenderStats.VBO && g_StudioRenderStats.DrawCalls==1 && g_TextureCache.empty());
+  ClearStudioGeometry();
   // Actual GL buffer destruction, context-independent CPU edits and cache
   // reuse.
   Draw(object, true);
@@ -176,24 +238,25 @@ static GameObject Grid() {
   return object;
 }
 static void Measure(const GameObject &object, const char *name, bool cached,
-                    bool cold) {
+                    bool cold, bool depthOnly = false,
+                    const char *scenario = "mesh_submission") {
   std::vector<double> samples;
   for (int run = 0; run < 5; ++run) {
     if (cold)
       ClearStudioGeometry();
     if (!cold)
-      Draw(object, cached); // warm-up and driver cache excluded
+      Draw(object, cached, depthOnly); // warm-up and driver cache excluded
     auto start = std::chrono::steady_clock::now();
     const int repeats = cold ? 1 : 8;
     for (int i = 0; i < repeats; ++i)
-      Draw(object, cached);
+      Draw(object, cached, depthOnly);
     auto end = std::chrono::steady_clock::now();
     samples.push_back(
         std::chrono::duration<double, std::milli>(end - start).count() /
         repeats);
   }
   std::sort(samples.begin(), samples.end());
-  std::cout << "mesh_submission," << name << "," << object.Indices.size() / 3
+  std::cout << scenario << "," << name << "," << object.Indices.size() / 3
             << "," << g_StudioRenderStats.DrawCalls << "," << std::fixed
             << std::setprecision(6) << samples[2] << ","
             << g_StudioRenderStats.CacheBytes << ","
@@ -240,6 +303,19 @@ int main() {
   Measure(grid, "cached_vbo_cold", true, true);
   ForceClientArrays();
   Measure(grid, "cached_client_arrays_warm", true, false);
+  ClearStudioTextures();
+  // Same grid and depth pixels: compare the old full-material submission
+  // with the shadow-only path. Times are local to the current GL driver.
+  grid.Materials.resize(12);
+  for(size_t i=0;i<grid.Materials.size();++i)
+    grid.Materials[i].Texture="render-bench-"+std::to_string(i);
+  grid.FaceMaterials.resize(grid.Faces.size());
+  for(size_t i=0;i<grid.FaceMaterials.size();++i)
+    grid.FaceMaterials[i]=uint32_t(i%grid.Materials.size());
+  glColorMask(GL_FALSE,GL_FALSE,GL_FALSE,GL_FALSE);
+  Measure(grid,"full_material",true,false,false,"shadow_submission");
+  Measure(grid,"depth_only",true,false,true,"shadow_submission");
+  glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
   ClearStudioTextures();
   SDL_GL_DeleteContext(context);
   SDL_DestroyWindow(window);
