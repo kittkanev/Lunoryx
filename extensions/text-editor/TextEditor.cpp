@@ -3,25 +3,11 @@
 #include <string>
 #include <regex>
 #include <cmath>
+#include <cctype>
 
 #include "TextEditor.h"
 
 #include "imgui.h"
-
-// TODO
-// - multiline comments vs single-line: latter is blocking start of a ML
-
-template<class InputIt1, class InputIt2, class BinaryPredicate>
-bool equals(InputIt1 first1, InputIt1 last1,
-	InputIt2 first2, InputIt2 last2, BinaryPredicate p)
-{
-	for (; first1 != last1 && first2 != last2; ++first1, ++first2)
-	{
-		if (!p(*first1, *first2))
-			return false;
-	}
-	return first1 == last1 && first2 == last2;
-}
 
 TextEditor::TextEditor()
 	: mLineSpacing(1.0f)
@@ -2255,121 +2241,84 @@ void TextEditor::ColorizeInternal()
 
 	if (mCheckComments)
 	{
-		auto endLine = mLines.size();
-		auto endIndex = 0;
-		auto commentStartLine = endLine;
-		auto commentStartIndex = endIndex;
-		auto withinString = false;
-		auto withinSingleLineComment = false;
-		auto withinPreproc = false;
-		auto firstChar = true;			// there is no other non-whitespace characters in the line before
-		auto concatenate = false;		// '\' on the very end of the line
-		auto currentLine = 0;
-		auto currentIndex = 0;
-		while (currentLine < endLine || currentIndex < endIndex)
+		const auto& blockStart = mLanguageDefinition.mCommentStart;
+		const auto& blockEnd = mLanguageDefinition.mCommentEnd;
+		const auto& lineStart = mLanguageDefinition.mSingleLineComment;
+		const bool singleQuotedStrings = mLanguageDefinition.mName == "Lua" ||
+			mLanguageDefinition.mName == "C#";
+		bool blockComment = false;
+		bool lineComment = false;
+		bool preprocessor = false;
+		bool continued = false;
+		char quote = 0;
+		for (auto& line : mLines)
 		{
-			auto& line = mLines[currentLine];
-
-			if (currentIndex == 0 && !concatenate)
+			if (!continued)
 			{
-				withinSingleLineComment = false;
-				withinPreproc = false;
-				firstChar = true;
+				lineComment = false;
+				preprocessor = false;
+				quote = 0;
 			}
-
-			concatenate = false;
-
-			if (!line.empty())
+			continued = !line.empty() && line.back().mChar == '\\';
+			bool firstChar = true;
+			for (std::size_t index = 0; index < line.size();)
 			{
-				auto& g = line[currentIndex];
-				auto c = g.mChar;
-
-				if (c != mLanguageDefinition.mPreprocChar && !isspace(c))
+				const char c = line[index].mChar;
+				const auto matches = [&](const std::string& marker) {
+					return !marker.empty() && marker.size() <= line.size() - index &&
+						std::equal(marker.begin(), marker.end(), line.begin() + index,
+							[](char expected, const Glyph& actual) { return expected == actual.mChar; });
+				};
+				std::size_t count = std::min<std::size_t>(UTF8CharLength(c), line.size() - index);
+				bool closeBlock = false;
+				if (blockComment)
+				{
+					closeBlock = matches(blockEnd);
+					if (closeBlock)
+						count = blockEnd.size();
+				}
+				else if (!lineComment)
+				{
+					if (quote)
+					{
+						if (c == '\\' && index + 1 < line.size())
+							count = 1 + std::min<std::size_t>(
+								UTF8CharLength(line[index + 1].mChar), line.size() - index - 1);
+						else if (c == quote)
+						{
+							if (index + 1 < line.size() && line[index + 1].mChar == quote)
+								count = 2;
+							else
+								quote = 0;
+						}
+					}
+					// Lua's "--[[" must win over its "--" prefix.
+					else if (matches(blockStart))
+					{
+						blockComment = true;
+						count = blockStart.size();
+					}
+					else if (matches(lineStart))
+					{
+						lineComment = true;
+						count = lineStart.size();
+					}
+					else if (c == '"' || (singleQuotedStrings && c == '\''))
+						quote = c;
+					else if (firstChar && c == mLanguageDefinition.mPreprocChar)
+						preprocessor = true;
+				}
+				if (!std::isspace(static_cast<unsigned char>(c)))
 					firstChar = false;
-
-				if (currentIndex == (int)line.size() - 1 && line[line.size() - 1].mChar == '\\')
-					concatenate = true;
-
-				bool inComment = (commentStartLine < currentLine || (commentStartLine == currentLine && commentStartIndex <= currentIndex));
-
-				if (withinString)
+				for (std::size_t end = index + count; index < end; ++index)
 				{
-					line[currentIndex].mMultiLineComment = inComment;
-
-					if (c == '\"')
-					{
-						if (currentIndex + 1 < (int)line.size() && line[currentIndex + 1].mChar == '\"')
-						{
-							currentIndex += 1;
-							if (currentIndex < (int)line.size())
-								line[currentIndex].mMultiLineComment = inComment;
-						}
-						else
-							withinString = false;
-					}
-					else if (c == '\\')
-					{
-						currentIndex += 1;
-						if (currentIndex < (int)line.size())
-							line[currentIndex].mMultiLineComment = inComment;
-					}
+					auto& glyph = line[index];
+					glyph.mMultiLineComment = blockComment;
+					glyph.mComment = lineComment;
+					glyph.mPreprocessor = preprocessor;
 				}
-				else
-				{
-					if (firstChar && c == mLanguageDefinition.mPreprocChar)
-						withinPreproc = true;
-
-					if (c == '\"')
-					{
-						withinString = true;
-						line[currentIndex].mMultiLineComment = inComment;
-					}
-					else
-					{
-						auto pred = [](const char& a, const Glyph& b) { return a == b.mChar; };
-						auto from = line.begin() + currentIndex;
-						auto& startStr = mLanguageDefinition.mCommentStart;
-						auto& singleStartStr = mLanguageDefinition.mSingleLineComment;
-
-						if (singleStartStr.size() > 0 &&
-							currentIndex + singleStartStr.size() <= line.size() &&
-							equals(singleStartStr.begin(), singleStartStr.end(), from, from + singleStartStr.size(), pred))
-						{
-							withinSingleLineComment = true;
-						}
-						else if (!withinSingleLineComment && currentIndex + startStr.size() <= line.size() &&
-							equals(startStr.begin(), startStr.end(), from, from + startStr.size(), pred))
-						{
-							commentStartLine = currentLine;
-							commentStartIndex = currentIndex;
-						}
-
-						inComment = inComment = (commentStartLine < currentLine || (commentStartLine == currentLine && commentStartIndex <= currentIndex));
-
-						line[currentIndex].mMultiLineComment = inComment;
-						line[currentIndex].mComment = withinSingleLineComment;
-
-						auto& endStr = mLanguageDefinition.mCommentEnd;
-						if (currentIndex + 1 >= (int)endStr.size() &&
-							equals(endStr.begin(), endStr.end(), from + 1 - endStr.size(), from + 1, pred))
-						{
-							commentStartIndex = endIndex;
-							commentStartLine = endLine;
-						}
-					}
-				}
-				line[currentIndex].mPreprocessor = withinPreproc;
-				currentIndex += UTF8CharLength(c);
-				if (currentIndex >= (int)line.size())
-				{
-					currentIndex = 0;
-					++currentLine;
-				}
-			}
-			else
-			{
-				currentIndex = 0;
-				++currentLine;
+				if (closeBlock)
+					blockComment = false;
 			}
 		}
 		mCheckComments = false;
